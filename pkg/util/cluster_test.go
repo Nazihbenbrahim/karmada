@@ -17,15 +17,19 @@ limitations under the License.
 package util
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	clusterv1alpha1 "github.com/karmada-io/karmada/pkg/apis/cluster/v1alpha1"
 	karmadaclientset "github.com/karmada-io/karmada/pkg/generated/clientset/versioned"
@@ -505,6 +509,121 @@ func TestGetCluster(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("GetCluster() got = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetClusterSet(t *testing.T) {
+	tests := []struct {
+		name       string
+		hostClient client.Client
+		want       sets.Set[string]
+		wantErr    bool
+	}{
+		{
+			name:       "no clusters, returns empty set",
+			hostClient: fakeclient.NewClientBuilder().WithScheme(gclient.NewSchema()).Build(),
+			want:       sets.New[string](),
+			wantErr:    false,
+		},
+		{
+			name: "multiple clusters, returns their names",
+			hostClient: fakeclient.NewClientBuilder().WithScheme(gclient.NewSchema()).
+				WithObjects(newCluster("member1"), newCluster("member2")).Build(),
+			want:    sets.New[string]("member1", "member2"),
+			wantErr: false,
+		},
+		{
+			name: "list error, returns error",
+			hostClient: fakeclient.NewClientBuilder().WithScheme(gclient.NewSchema()).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+						return errors.New("failed to list clusters")
+					},
+				}).Build(),
+			want:    nil,
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := GetClusterSet(tt.hostClient)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("GetClusterSet() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if !tt.wantErr && !got.Equal(tt.want) {
+				t.Errorf("GetClusterSet() got = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetClusterWithKarmadaClient(t *testing.T) {
+	type args struct {
+		client      karmadaclientset.Interface
+		clusterName string
+	}
+	tests := []struct {
+		name      string
+		args      args
+		want      *clusterv1alpha1.Cluster
+		wantExist bool
+		wantErr   bool
+	}{
+		{
+			name: "cluster exists",
+			args: args{
+				client:      karmadaclientsetfake.NewClientset(newCluster("test")),
+				clusterName: "test",
+			},
+			want:      newCluster("test"),
+			wantExist: true,
+			wantErr:   false,
+		},
+		{
+			name: "cluster not found",
+			args: args{
+				client:      karmadaclientsetfake.NewClientset(),
+				clusterName: "test",
+			},
+			want:      nil,
+			wantExist: false,
+			wantErr:   false,
+		},
+		{
+			name: "get cluster error",
+			args: args{
+				client: func() karmadaclientset.Interface {
+					c := karmadaclientsetfake.NewClientset()
+					c.PrependReactor("get", "*", errorAction)
+					return c
+				}(),
+				clusterName: "test",
+			},
+			want:      nil,
+			wantExist: false,
+			wantErr:   true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, exist, err := GetClusterWithKarmadaClient(tt.args.client, tt.args.clusterName)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("GetClusterWithKarmadaClient() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if exist != tt.wantExist {
+				t.Errorf("GetClusterWithKarmadaClient() exist = %v, want %v", exist, tt.wantExist)
+			}
+			if got != nil {
+				// remove fields injected by fake client
+				got.TypeMeta = metav1.TypeMeta{}
+				got.ResourceVersion = ""
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("GetClusterWithKarmadaClient() got = %v, want %v", got, tt.want)
 			}
 		})
 	}
